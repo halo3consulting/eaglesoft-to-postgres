@@ -1,0 +1,93 @@
+{{- $check := .Values.alerts.stalenessCheck }}
+{{- if and $check.enabled .Values.alerts.existingSecretName }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "eaglesoft-sync.fullname" . }}-staleness-check
+  labels:
+    {{- include "eaglesoft-sync.labels" . | nindent 4 }}
+data:
+  check_staleness.sh: |
+    {{- .Files.Get "files/check_staleness.sh" | nindent 4 }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "eaglesoft-sync.fullname" . }}-staleness-check
+  labels:
+    {{- include "eaglesoft-sync.labels" . | nindent 4 }}
+    app.kubernetes.io/component: staleness-check
+spec:
+  schedule: {{ $check.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  startingDeadlineSeconds: 600
+  jobTemplate:
+    metadata:
+      labels:
+        {{- include "eaglesoft-sync.labels" . | nindent 8 }}
+        app.kubernetes.io/component: staleness-check
+    spec:
+      activeDeadlineSeconds: 300
+      # The script retries internally; a Job retry would send a duplicate alert.
+      backoffLimit: 0
+      template:
+        metadata:
+          labels:
+            {{- include "eaglesoft-sync.selectorLabels" . | nindent 12 }}
+            app.kubernetes.io/component: staleness-check
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          # No imagePullSecrets on purpose: this must keep working when the
+          # sync image's registry credential does not.
+          {{- with .Values.podSecurityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.affinity }}
+          affinity:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.tolerations }}
+          tolerations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          containers:
+            - name: check
+              image: {{ $check.image | quote }}
+              imagePullPolicy: IfNotPresent
+              command: ["sh", "/scripts/check_staleness.sh"]
+              {{- with .Values.containerSecurityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
+              env:
+                - name: MAX_AGE_MINUTES
+                  value: {{ $check.maxAgeMinutes | quote }}
+                - name: REMINDER_AFTER_MINUTES
+                  value: {{ $check.reminderAfterMinutes | quote }}
+                {{- range $pgVar, $key := dict "PGHOST" "POSTGRES_HOST" "PGDATABASE" "POSTGRES_DATABASE" "PGUSER" "POSTGRES_USERNAME" "PGPASSWORD" "POSTGRES_PASSWORD" }}
+                - name: {{ $pgVar }}
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ include "eaglesoft-sync.secretName" $ }}
+                      key: {{ $key }}
+                {{- end }}
+              envFrom:
+                - secretRef:
+                    name: {{ .Values.alerts.existingSecretName }}
+              volumeMounts:
+                - name: script
+                  mountPath: /scripts
+                  readOnly: true
+          volumes:
+            - name: script
+              configMap:
+                name: {{ include "eaglesoft-sync.fullname" . }}-staleness-check
+{{- end }}

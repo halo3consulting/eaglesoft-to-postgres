@@ -83,6 +83,24 @@ kubectl get configmap eaglesoft-sync-config -n eaglesoft-sync \
   -o jsonpath='{.data.sync_config\.yaml}' | head -20
 ```
 
+### Staleness alerts
+
+Jobs with `alertOnFailure` report their own failures, but a job that never
+starts cannot. The `eaglesoft-sync-staleness-check` CronJob covers that: every
+hour it reads `sync_metadata.sync_runs` and sends a Pushover alert if no sync
+has succeeded in the last 60 minutes, or if the database cannot be read. It
+repeats hourly until syncs recover. It needs `alerts.existingSecretName`;
+settings are under `alerts.stalenessCheck` in `values.yaml`.
+
+If it fires, check for pods stuck in `ImagePullBackOff` first:
+
+```bash
+kubectl get pods -n eaglesoft-sync
+```
+
+It runs in the same cluster as the syncs, so it cannot alert if the cluster or
+its internet connection is down.
+
 ### Full rebuilds
 
 The chart schedules `full_rebuild` weekly (Sunday 2 AM by default). This is
