@@ -29,6 +29,14 @@ import uuid
 # Load environment variables
 load_dotenv()
 
+# change_type values written to the rw_<table> CDC tracking tables by Eaglesoft's
+# rw_audit_<table> triggers. Inserts are logged as 'I' ('N' is also accepted for safety).
+# The sync used to check only 'N', so every 'I' row matched nothing and was then deleted
+# from the rw_ table: inserts were silently dropped until the weekly full rebuild.
+CDC_INSERT_TYPES = ("I", "N")
+CDC_UPSERT_TYPES = CDC_INSERT_TYPES + ("U",)
+CDC_DELETE_TYPES = ("D",)
+
 
 def _qi(ident: str) -> str:
     """Quote a SQL identifier preserving case — use for SQL Anywhere source-side SQL.
@@ -1211,7 +1219,7 @@ class DataSync:
         self.logger.info(f"Primary key for {table_name}: {primary_key}")
 
         # Track statistics
-        stats = {"inserts": 0, "updates": 0, "deletes": 0, "errors": 0}
+        stats = {"inserts": 0, "updates": 0, "deletes": 0, "errors": 0, "unknown": 0}
         processed_pks = []
 
         try:
@@ -1254,10 +1262,21 @@ class DataSync:
                         pk_values = change[0:num_pk_cols]
 
                     # datetime_modified and change_type are after PK columns
-                    change_type = change[num_pk_cols + 1]
+                    change_type = (change[num_pk_cols + 1] or "").strip().upper()
+
+                    if change_type not in CDC_UPSERT_TYPES + CDC_DELETE_TYPES:
+                        # Leave the row in the rw_ table: deleting a change we did not
+                        # apply is how inserts were silently lost (see CDC_INSERT_TYPES).
+                        pk_display = pk_values[0] if num_pk_cols == 1 else pk_values
+                        self.logger.warning(
+                            f"Unknown change_type {change_type!r} in {rw_table_name} for "
+                            f"{primary_key}={pk_display}; leaving it unprocessed"
+                        )
+                        stats["unknown"] += 1
+                        continue
 
                     try:
-                        if change_type in ("N", "U"):  # New or Updated
+                        if change_type in CDC_UPSERT_TYPES:  # Inserted or Updated
                             # Build WHERE clause for composite keys
                             where_clause = " AND ".join([f"{_qi(col)} = ?" for col in pk_columns])
 
@@ -1285,7 +1304,7 @@ class DataSync:
                                     [record],
                                 )
 
-                                if change_type == "N":
+                                if change_type in CDC_INSERT_TYPES:
                                     stats["inserts"] += 1
                                 else:
                                     stats["updates"] += 1
@@ -1296,7 +1315,7 @@ class DataSync:
                                 )
                                 stats["errors"] += 1
 
-                        elif change_type == "D":  # Deleted
+                        elif change_type in CDC_DELETE_TYPES:  # Deleted
                             # Build WHERE clause for DELETE with composite keys
                             where_clause = " AND ".join([f"{_qi_pg(col)} = %s" for col in pk_columns])
 
@@ -1367,7 +1386,8 @@ class DataSync:
             self.logger.info(
                 f"CDC sync completed for {table_name}: "
                 f"{stats['inserts']} inserts, {stats['updates']} updates, "
-                f"{stats['deletes']} deletes, {stats['errors']} errors"
+                f"{stats['deletes']} deletes, {stats['errors']} errors, "
+                f"{stats['unknown']} unknown change types left in {rw_table_name}"
             )
 
             return {

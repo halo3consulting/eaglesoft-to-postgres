@@ -52,9 +52,11 @@ tables:
     tags: [critical, cdc]
 
   # NOTE: "transactions" is NOT synced. PPM.transactions is a view over
-  # transactions_header + transactions_detail, and its rw_transactions CDC
-  # feed only emits updates (no inserts), which silently dropped new rows.
-  # It is replicated as a Postgres view instead — see sql/create_transactions_view.sql.
+  # transactions_header + transactions_detail, so it is replicated as a
+  # Postgres view over those synced tables instead — see
+  # sql/create_transactions_view.sql. (Its old CDC sync lost new rows because
+  # the sync ignored the 'I' insert records rw_audit_transactions writes, not
+  # because the feed lacked inserts; see CDC_INSERT_TYPES in the sync script.)
 
   - name: transactions_header
     source_schema: PPM
