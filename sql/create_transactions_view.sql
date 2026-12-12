@@ -2,13 +2,20 @@
 -- transactions_header + transactions_detail.
 --
 -- Why: PPM.transactions in Eaglesoft is itself a view over these two
--- tables, and its rw_transactions CDC feed emits only UPDATE events —
--- zero inserts/deletes — so the synced copy silently loses every new
--- transaction that never receives a later update (~5,900 rows missing
--- as of 2026-07-26, growing daily since the 2026-05-03 full rebuild).
--- Replicating the view in Postgres makes transactions exactly as fresh
--- as transactions_header/transactions_detail and removes a redundant
--- 416 MB table.
+-- tables. Replicating the view in Postgres makes transactions exactly as
+-- fresh as transactions_header/transactions_detail and removes a
+-- redundant 416 MB table.
+--
+-- Correction (2026-12-11): this script originally said the
+-- rw_transactions CDC feed emits only UPDATE events. That was wrong.
+-- The rw_audit_transactions trigger (on transactions_header) logs
+-- inserts as change_type 'I', but the CDC sync only recognised 'N', so
+-- it discarded every 'I' row and then deleted it from rw_transactions.
+-- New transactions were only picked up if they were updated after that,
+-- which is how ~5,900 rows went missing (as of 2026-07-26, since the
+-- 2026-05-03 full rebuild). The same bug affected every CDC table; it is
+-- fixed in sybase_postgres_sync.py (CDC_INSERT_TYPES). The view is kept
+-- because it is the simpler design, not because the feed is broken.
 --
 -- Deploy order:
 --   1. Commit the sync_config.yaml change removing the transactions
