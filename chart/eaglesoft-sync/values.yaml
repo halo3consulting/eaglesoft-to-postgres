@@ -142,6 +142,25 @@ syncConfig: |
 alerts:
   existingSecretName: ""
 
+  # Separate CronJob that alerts when no sync of any kind has succeeded within
+  # maxAgeMinutes. Failure alerts come from the sync script, so they cannot
+  # report a sync pod that never starts (e.g. an expired registry credential).
+  # Only created when existingSecretName is set. The credentials Secret must
+  # contain POSTGRES_HOST, POSTGRES_DATABASE, POSTGRES_USERNAME and
+  # POSTGRES_PASSWORD.
+  # It runs in this cluster, so it cannot report the cluster itself being down.
+  stalenessCheck:
+    enabled: true
+    # Public image on purpose: it must not need the sync image's credential.
+    image: postgres:17-alpine
+    # Each run while stale sends one alert, so this is also the reminder interval.
+    schedule: "20 * * * *"
+    maxAgeMinutes: 60
+    # Alerts are high priority until the last success is this old, then drop to
+    # normal priority. Keep it above maxAgeMinutes plus the schedule interval,
+    # so that the first alert is always high priority.
+    reminderAfterMinutes: 135
+
 # ---------------------------------------------------------------------------
 # Sync jobs (CronJobs)
 # ---------------------------------------------------------------------------
