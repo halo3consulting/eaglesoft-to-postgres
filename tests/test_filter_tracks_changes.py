@@ -209,6 +209,8 @@ def test_config_quick_job_follows_the_audit_log():
     assert planned["sync_strategy"] == "query_filter"
     assert planned["filter_tracks_changes"] is True
     assert "planned_services_audit" in planned["filter_query"]
+    # the audit log skips updates of rows with no appointment; status_date covers those
+    assert "status_date" in planned["filter_query"]
     assert tables["planned_services_audit"]["sync_strategy"] == "incremental_pk"
     assert tables["planned_services_audit"]["primary_key"] == "audit_id"
 
