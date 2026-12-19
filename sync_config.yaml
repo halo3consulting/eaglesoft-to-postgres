@@ -84,6 +84,43 @@ tables:
     sync_strategy: cdc
     tags: [critical, cdc]
 
+  # Planned (treatment-planned) services, one row per planned procedure.
+  # Joins to treatment_plan_items on (patient_id, line_number). Eaglesoft
+  # DELETES the row when the service is completed at walkout, so removing
+  # deleted rows matters here.
+  #
+  # There is no rw_planned_services tracking table, and adding one means
+  # writing to Eaglesoft, so this is not cdc. Instead the filter reads
+  # Eaglesoft's own planned_services_audit log: every 'quick' run upserts the
+  # rows changed in the last 3 days and (filter_tracks_changes) deletes the
+  # ones that no longer exist.
+  #
+  # That log is incomplete: its trigger records inserts, deletes and updates
+  # of rows that are (or were just) on an appointment, but NOT an update of a
+  # row with no appointment, such as marking an unscheduled service rejected.
+  # Eaglesoft stamps status_date on a status change, so the filter also takes
+  # rows by status_date. What neither catches (e.g. a fee edit on an
+  # unscheduled service) waits for the nightly job, which reloads the whole
+  # table (see jobs.nightly.overrides); so does an outage longer than 3 days.
+  - name: planned_services
+    source_schema: PPM
+    target_schema: public
+    sync_strategy: query_filter
+    filter_query: "SELECT patient_id, line_number FROM PPM.planned_services_audit WHERE date_modified > DATEADD(day, -3, NOW()) AND patient_id IS NOT NULL AND line_number IS NOT NULL UNION SELECT patient_id, line_number FROM PPM.planned_services WHERE status_date >= DATEADD(day, -3, TODAY())"
+    filter_tracks_changes: true
+    tags: [critical, treatment]
+
+  # Eaglesoft's change log for planned_services: one row per insert (I),
+  # update (U) or delete (D), with the time. Append-only; it has no declared
+  # primary key, audit_id is unique. History starts 2023-09-08. This is the
+  # only record that a planned service existed once its row is deleted.
+  - name: planned_services_audit
+    source_schema: PPM
+    primary_key: audit_id
+    target_schema: public
+    sync_strategy: incremental_pk
+    tags: [critical, treatment]
+
   # Incremental tables
   - name: bulk_payments
     source_schema: PPM
@@ -347,6 +384,10 @@ jobs:
   nightly:
     description: "Nightly sync of all tables using their configured strategies"
     # No filters = all tables included by default
+    overrides:
+      # Whole-table reload: the 'quick' runs only follow the audit log
+      planned_services:
+        sync_strategy: full
 
   # Full rebuild - runs weekly to ensure 100% consistency
   # Forces ALL tables to truncate and reload (slow but thorough)
