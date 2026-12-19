@@ -184,6 +184,7 @@ Orchestrates everything about a sync run:
 - **Query Filter (`query_filter`)**:
   - Uses a user-provided `filter_query` (Sybase SQL) as a subquery to limit which PKs are synced.
   - Handles both single-column and composite primary keys, switching between `IN` and `EXISTS`-based joins.
+  - With `filter_tracks_changes: true` the filter is treated as a change log for a table that is mirrored whole (used for `planned_services`, whose filter reads Eaglesoft's `planned_services_audit`): a newly created target table gets a full initial load, and after each upsert the rows the filter names that no longer exist in the source are deleted from the target (`delete_rows_missing_from_source`). Give such a table a `full` override in the nightly job so anything outside the filter's time window is repaired.
 - **CDC (`sync_table_cdc`)**:
   - Reads from `rw_{table}` change-tracking tables in Sybase.
   - For each change row, fetches the current record from the base table and upserts into Postgres (for `N`/`U`) or deletes from Postgres (for `D`).

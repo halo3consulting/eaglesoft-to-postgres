@@ -1043,10 +1043,12 @@ class DataSync:
 
                 # If CDC/incremental strategy but table was just created, do initial full sync
                 # query_filter doesn't need this since it always filters based on the query
-                if table_was_created and strategy in (
-                    "cdc",
-                    "incremental",
-                    "incremental_pk",
+                # A query_filter table whose filter names *changed* rows
+                # (filter_tracks_changes) is a whole-table mirror too, so it also needs
+                # the initial load; a plain query_filter table is a deliberate subset.
+                if table_was_created and (
+                    strategy in ("cdc", "incremental", "incremental_pk")
+                    or (strategy == "query_filter" and table_config.get("filter_tracks_changes"))
                 ):
                     self.logger.info(
                         f"Table {table_name} newly created. Performing initial full sync "
@@ -1096,6 +1098,7 @@ class DataSync:
                 batch_size = self.config["sync"]["batch_size"]
                 total_records = 0
                 last_value = None
+                rows_deleted = 0
 
                 with target_conn.cursor() as target_cursor:
                     # Clear target table if full sync
@@ -1134,6 +1137,14 @@ class DataSync:
 
                         self.logger.debug(f"Processed {total_records} records from {table_name}")
 
+                    # Remove rows the filter names that the source no longer has
+                    if effective_strategy == "query_filter" and table_config.get(
+                        "filter_tracks_changes"
+                    ):
+                        rows_deleted = self.delete_rows_missing_from_source(
+                            source_conn, target_cursor, table_config
+                        )
+
                     target_conn.commit()
 
                 # Update sync state (only if using incremental strategies, not initial full sync)
@@ -1151,6 +1162,10 @@ class DataSync:
 
                 duration = (datetime.now() - start_time).total_seconds()
                 self.logger.info(f"Completed sync for {table_name}: {total_records} records in {duration:.2f}s")
+                if rows_deleted:
+                    self.logger.info(
+                        f"Removed {rows_deleted} rows from {table_name} that were deleted at the source"
+                    )
 
                 result = {
                     "table": table_name,
@@ -1169,6 +1184,7 @@ class DataSync:
                         end_time=datetime.now(),
                         records_synced=total_records,
                         status="success",
+                        stats={"deletes": rows_deleted} if rows_deleted else None,
                     )
 
                 return result
@@ -1406,6 +1422,66 @@ class DataSync:
                 "error": str(e),
                 "stats": stats,
             }
+
+    def delete_rows_missing_from_source(self, source_conn, target_cursor, table_config: Dict) -> int:
+        """Delete target rows that filter_query names but the source no longer has.
+
+        For query_filter tables with filter_tracks_changes: the filter returns the
+        primary keys of recently changed rows (for example from an Eaglesoft audit
+        table), and that includes rows that were deleted. The main query only
+        returns rows that still exist, so without this step a deleted row would
+        stay in the mirror until the next full sync.
+
+        Runs after the upsert, as one source statement: a row deleted since the
+        upsert read is removed here, and a row inserted since then is simply not
+        listed and arrives on the next run.
+
+        Returns:
+            int: number of rows deleted from the target
+        """
+        table_name = table_config["name"]
+        source_schema = table_config.get("source_schema", "dbo")
+        target_schema = table_config["target_schema"]
+        primary_key = table_config.get("primary_key") or self.get_primary_key(
+            source_conn, table_name
+        )
+        pk_columns = [col.strip() for col in primary_key.split(",")]
+        filter_query = table_config["filter_query"].strip()
+
+        join_conditions = " AND ".join(
+            f"source_rows.{_qi(col)} = filter_results.{_qi(col)}" for col in pk_columns
+        )
+        selected = ", ".join(f"filter_results.{_qi(col)}" for col in pk_columns)
+
+        with closing(source_conn.cursor()) as source_cursor:
+            source_cursor.execute(
+                f"""
+                SELECT DISTINCT {selected}
+                FROM ({filter_query}) AS filter_results
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM {_qi(source_schema)}.{_qi(table_name)} AS source_rows
+                    WHERE {join_conditions}
+                )
+            """
+            )
+            missing = [tuple(row) for row in source_cursor.fetchall()]
+
+        if not missing:
+            return 0
+
+        where_clause = " AND ".join(f"{_qi_pg(col)} = %s" for col in pk_columns)
+        deleted = 0
+        for pk_values in missing:
+            target_cursor.execute(
+                f"""
+                DELETE FROM {_qi_pg(target_schema)}.{_qi_pg(table_name)}
+                WHERE {where_clause}
+            """,
+                pk_values,
+            )
+            deleted += max(target_cursor.rowcount, 0)
+
+        return deleted
 
     def build_source_query(self, source_conn, table_config: Dict) -> str:
         """Build source query based on sync strategy"""
